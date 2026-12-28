@@ -1,0 +1,456 @@
+---
+title: "Sickness absence, disability pension and return to work"
+subtitle: "RTB 2020 baseline cohort | MiDAS descriptive report"
+lang: en
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: "Show R code"
+    embed-resources: true
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+params:
+  data_dir: ""
+  index_population: "MSD_CMD"
+---
+
+This report describes recorded sickness absence (SA), disability pension (DP), and **register-based proxies** for return to work (RTW) and sustainable return to work (SRTW). It reads the saved outputs of `03_manage_FK_MiDAS.R`; it does not rebuild the cohort or read the original register files. Keep this HTML file and all derived data in the approved secure environment. Apply the project's disclosure rules before sharing any table or figure.
+
+```{r}
+#| label: setup
+#| include: false
+library(arrow)
+library(data.table)
+library(ggplot2)
+library(knitr)
+options(arrow.unsafe_metadata = FALSE)
+parquet_base <- Sys.getenv("PARQUET_BASE", unset = "/safe/data/ANDRA_PROJEKT/20260818_anb/data_parquet")
+data_dir <- if (nzchar(params$data_dir)) params$data_dir else Sys.getenv(
+  "MIDAS_OUTPUT_DIR", unset = file.path(parquet_base, "derived_2020_cohort", "midas"))
+if (!params$index_population %in% c("MSD_CMD", "all")) stop("index_population must be MSD_CMD or all")
+read_dt <- function(filename, cols = NULL) {
+  path <- file.path(data_dir, filename)
+  if (!file.exists(path)) stop("Run 03_manage_FK_MiDAS.R first. Missing: ", path)
+  DT <- arrow::read_parquet(path, col_select = cols)
+  setDT(DT); setkey(DT, NULL); setindex(DT, NULL)
+  DT
+}
+# Explicit numeric storage avoids our previous grouped median type error.
+pct <- function(x) if (length(x) && any(!is.na(x))) round(100 * mean(x, na.rm = TRUE), 2) else NA_real_
+stat <- function(x) {
+  z <- as.numeric(x[!is.na(x)])
+  if (!length(z)) return(list(n = 0L, missing = length(x), mean = NA_real_, sd = NA_real_,
+    p25 = NA_real_, median = NA_real_, p75 = NA_real_, p90 = NA_real_, min = NA_real_, max = NA_real_))
+  q <- quantile(z, c(.25, .50, .75, .90), names = FALSE)
+  list(n = length(z), missing = sum(is.na(x)), mean = round(mean(z), 2),
+       sd = round(sd(z), 2), p25 = q[1L], median = q[2L], p75 = q[3L], p90 = q[4L],
+       min = min(z), max = max(z))
+}
+# Do not assume a sex coding. Replace this mapping only if verified.
+sex_label <- function(x) fifelse(is.na(x), "Missing", as.character(x))
+status_levels <- c("Neither SA nor DP", "SA only", "DP only", "Both SA and DP", "Unknown / no observation")
+status_colors <- c("Neither SA nor DP" = "#8B9BA8", "SA only" = "#3478A6", "DP only" = "#CF8B37",
+  "Both SA and DP" = "#7956A3", "Unknown / no observation" = "#D4D4D4")
+theme_set(theme_minimal(base_size = 12) + theme(legend.position = "bottom", panel.grid.minor = element_blank()))
+info <- fread(file.path(data_dir, "midas_run_info.csv"))
+fu_start <- as.IDate(info$fu_start[1L]); fu_end <- as.IDate(info$fu_end[1L])
+```
+
+## Study population and definitions
+
+```{r}
+#| label: tbl-cohort
+#| tbl-cap: "Processing settings and cohort counts"
+kable(transpose(info, keep.names = "Setting"), col.names = c("Setting", "Value"))
+```
+
+The population consists of RTB 2020 members with recorded age attained in 2020 of at least `r info$minimum_age` years. There is no upper age restriction in this preliminary report. Sex is displayed using the stored codes, not inferred labels. The 2019 and 2020 summaries are retrospective calendar-year descriptions of the fixed baseline cohort, not person-time at risk or prevalence in the Swedish population in those years. In 2021 observation ends on the day before death or first emigration, or at 31 December, whichever comes first. Return after emigration does not reopen follow-up.
+
+- Gross days: days covered by a benefit interval, regardless of extent. Unique gross days remove overlaps within a benefit type.
+- Net days: calendar days multiplied by compensation extent (`omfattning`); missing extent remains missing. Summed net days are not interpreted as unique days. Annual allocation of recorded day totals is proportional to the original subperiod length, not an exact dated payment history.
+- RTW: first observed day after the end of continuous all-cause SA coverage following eligibility for a long spell (at least `r info$long_sa_days` days). Overlapping/adjacent SA cases are merged only for the cessation and recurrence calculations.
+- SRTW: the first RTW attempt followed by `r info$srtw_months` consecutive calendar months without recorded SA of any cause. An incomplete observation window is unknown rather than a failure, unless a recurrence has already been observed.
+- The first eligible index spell per person is selected separately for all-cause SA and for preliminary MSD/CMD SA. The MSD/CMD grouping is provisional, based on the earliest recorded diagnosis available by eligibility. Short employer-paid SA may be absent from MiDAS. The outcomes do not prove employment or actual work ability.
+
+## Annual sickness absence and disability pension
+
+```{r}
+#| label: annual-load
+#| include: false
+annual <- read_dt("cohort2020_annual_FK_status.parquet", c(
+  "lop_nr", "year", "sex", "observation_days", "status_fk", "sa_yes", "dp_yes",
+  "sa_n_spells", "dp_n_spells", "sa_unique_gross_days", "dp_unique_gross_days",
+  "sa_netto_days", "dp_netto_days", "sa_invalid_history", "dp_invalid_history",
+  "sa_overlap_flag", "dp_overlap_flag", "sa_missing_extent", "dp_missing_extent",
+  "prop_sa_netto", "prop_dp_netto", "prop_remaining", "prop_sa_dp"))
+annual[, sex_group := sex_label(sex)]
+annual[, status := factor(fcase(is.na(status_fk), status_levels[5L],
+  status_fk == 0L, status_levels[1L], status_fk == 1L, status_levels[2L],
+  status_fk == 2L, status_levels[3L], status_fk == 3L, status_levels[4L],
+  default = status_levels[5L]), levels = status_levels)]
+```
+
+### Follow-up and annual status
+
+```{r}
+#| label: tbl-observation
+#| tbl-cap: "Observation time by calendar year and sex"
+kable(annual[, .(N = .N, no_observation = sum(observation_days == 0),
+  mean_days = round(mean(observation_days), 1), total_observed_days = sum(as.numeric(observation_days)),
+  unknown_status = sum(is.na(status_fk))), by = .(year, sex_group)])
+```
+
+```{r}
+#| label: tbl-annual-status
+#| tbl-cap: "Recorded annual benefit status: counts and percentages of the fixed cohort"
+status_tab <- annual[, .(N = .N), by = .(year, sex_group, status)]
+status_tab[, percent := round(100 * N / sum(N), 2), by = .(year, sex_group)]
+setorder(status_tab, year, sex_group, status)
+kable(status_tab)
+```
+
+```{r}
+#| label: fig-annual-status
+#| fig-cap: "Annual benefit-status distribution, stratified by sex code. Unknown observations are displayed explicitly."
+#| fig-width: 9
+#| fig-height: 5
+# Use unrounded percentages in the graph.
+status_tab[, plot_pct := 100 * N / sum(N), by = .(year, sex_group)]
+ggplot(status_tab, aes(factor(year), plot_pct, fill = status)) +
+  geom_col(width = .65) + facet_wrap(~sex_group) +
+  scale_fill_manual(values = status_colors, drop = FALSE) +
+  labs(x = "Calendar year", y = "Fixed cohort (%)", fill = "Benefit status")
+```
+
+### Gross days, net days and spell counts
+
+The tables below describe each benefit separately. The recipients-only denominator consists of observed person-years with valid date histories and recorded benefit intervals. Net-day distributions additionally exclude person-years with within-benefit overlaps or missing extent, rather than treating such totals as zero. They are descriptive and not estimates of uninterrupted time at work.
+
+```{r}
+#| label: tbl-days
+#| results: asis
+for (benefit in c("sa", "dp")) {
+  recipients <- annual[get(paste0(benefit, "_yes")) == 1L & observation_days > 0L &
+                        get(paste0(benefit, "_invalid_history")) == 0L]
+  net <- paste0(benefit, "_netto_days")
+  recipients[get(paste0(benefit, "_overlap_flag")) == 1L, (net) := NA_real_]
+  for (metric in c(paste0(benefit, "_unique_gross_days"), net, paste0(benefit, "_n_spells"))) {
+    cat("\n\n#### ", metric, "\n\n", sep = "")
+    tab <- recipients[, stat(get(metric)), by = .(year, sex_group)]
+    print(kable(tab, digits = 2))
+    cat("\n\n")
+  }
+  rm(recipients)
+}
+```
+
+```{r}
+#| label: fig-gross-distribution
+#| fig-cap: "Distribution of unique gross benefit days among valid recipient person-years, 2021."
+#| fig-width: 9
+#| fig-height: 5
+# Bin before plotting; avoids sending millions of raw points to ggplot.
+plot_days <- rbindlist(lapply(c("sa", "dp"), function(b) {
+  x <- annual[year == 2021L & get(paste0(b, "_yes")) == 1L &
+    observation_days > 0L & get(paste0(b, "_invalid_history")) == 0L,
+    .(sex_group, days = get(paste0(b, "_unique_gross_days")))]
+  x[, band := cut(days, c(0, 29, 59, 89, 179, 269, 366),
+    labels = c("1-29", "30-59", "60-89", "90-179", "180-269", "270-366"))]
+  out <- x[!is.na(band), .(N = .N), by = .(sex_group, band)]
+  out[, `:=`(percent = 100 * N / sum(N), benefit = toupper(b)), by = sex_group]
+  out
+}))
+ggplot(plot_days, aes(band, percent, fill = sex_group)) + geom_col(position = "dodge") +
+  facet_wrap(~benefit) + labs(x = "Gross days", y = "Recipients (%)", fill = "Sex code")
+```
+
+### Net benefit-equivalent proportions
+
+The remaining share is the arithmetic remainder of net SA and DP proportions. Annual totals cannot establish whether the two benefits were received on the same days or covered complementary parts of work capacity. The remainder is **not** verified employment or intact work ability. The means below use only person-years with a calculable remainder, so their three components sum to 100% (up to rounding).
+
+```{r}
+#| label: tbl-shares
+#| tbl-cap: "Completeness of net proportions and mean shares of observed time"
+share_counts <- annual[, .(N = .N, valid = sum(!is.na(prop_remaining)),
+  missing = sum(is.na(prop_remaining)), combined_over_100 = sum(prop_sa_dp > 1, na.rm = TRUE),
+  SA_overlap = sum(sa_overlap_flag == 1L), DP_overlap = sum(dp_overlap_flag == 1L),
+  SA_missing_extent = sum(sa_missing_extent == 1L), DP_missing_extent = sum(dp_missing_extent == 1L)),
+  by = .(year, sex_group)]
+share_tab <- annual[!is.na(prop_remaining), .(SA = 100 * mean(prop_sa_netto),
+  DP = 100 * mean(prop_dp_netto), Remaining = 100 * mean(prop_remaining)), by = .(year, sex_group)]
+kable(merge(share_counts, share_tab, by = c("year", "sex_group"), all.x = TRUE), digits = 2)
+```
+
+```{r}
+#| label: fig-shares
+#| fig-cap: "Mean net benefit-equivalent proportions among complete person-years."
+#| fig-width: 9
+#| fig-height: 5
+shares_long <- melt(share_tab, id.vars = c("year", "sex_group"), variable.name = "component", value.name = "percent")
+ggplot(shares_long, aes(factor(year), percent, fill = component)) + geom_col(width = .65) +
+  facet_wrap(~sex_group) + scale_fill_manual(values = c(SA = "#3478A6", DP = "#CF8B37", Remaining = "#8B9BA8")) +
+  labs(x = "Year", y = "Mean share (%)", fill = "Component")
+```
+
+```{r}
+#| include: false
+rm(annual); gc(verbose = FALSE)
+```
+
+## Length of continuous SA and DP cases
+
+We use official `fall_` dates, one row per recorded case rather than per delfall. For cases overlapping an observable day of 2021, the in-year duration is clipped at observation end. The recorded full length is additionally summarized for cases whose last known day is on or before that endpoint; it is not a prospective measure of time at risk. Invalid or missing fall dates are not interpreted as zero days. These are **case-level** distributions, not person-level statistics.
+
+```{r}
+#| label: case-lengths
+#| include: false
+case_summary <- list(); case_bins <- list(); case_counts <- list(); history_lengths <- list()
+for (b in c("sa", "dp")) {
+  spells <- read_dt(paste0("fk_", b, "_spells_all.parquet"), c(
+    "lop_nr", "sex", "fall_from_datum", "fall_tom_datum", "spell_days", "observation_end"))
+  spells[, sex_group := sex_label(sex)]
+  spells[, `:=`(fall_from_datum = as.IDate(fall_from_datum), fall_tom_datum = as.IDate(fall_tom_datum),
+               observation_end = as.IDate(observation_end))]
+  case_counts[[b]] <- spells[, .(cases_all_history = .N,
+    persons_all_history = uniqueN(lop_nr), unknown_or_invalid_length = sum(is.na(spell_days) | spell_days <= 0L)), by = sex_group][, benefit := toupper(b)]
+  history_lengths[[b]] <- spells[!is.na(spell_days) & spell_days > 0L,
+    stat(spell_days), by = sex_group][, benefit := toupper(b)]
+  spells <- spells[!is.na(spell_days) & spell_days > 0L & observation_end >= fu_start &
+    fall_from_datum <= observation_end & fall_tom_datum >= fu_start]
+  spells[, days_2021 := as.integer(pmin(fall_tom_datum, observation_end) - pmax(fall_from_datum, fu_start)) + 1L]
+  spells[, ended_length := fifelse(fall_tom_datum <= observation_end, as.numeric(spell_days), NA_real_)]
+  case_summary[[b]] <- rbindlist(lapply(c("days_2021", "ended_length"), function(v) {
+    tab <- spells[, stat(get(v)), by = sex_group]
+    tab[, `:=`(benefit = toupper(b), measure = v)]
+    tab
+  }))
+  spells[, band := cut(days_2021, c(0, 29, 59, 89, 179, 269, 366),
+    labels = c("1-29", "30-59", "60-89", "90-179", "180-269", "270-366"))]
+  tab <- spells[, .(N = .N), by = .(sex_group, band)]
+  tab[, `:=`(percent = 100 * N / sum(N), benefit = toupper(b)), by = sex_group]
+  case_bins[[b]] <- tab
+  rm(spells); gc(verbose = FALSE)
+}
+```
+
+```{r}
+#| label: tbl-case-history
+#| tbl-cap: "Recorded cases in the full available history of the fixed cohort"
+kable(rbindlist(case_counts), digits = 2)
+```
+
+```{r}
+#| label: tbl-history-lengths
+#| tbl-cap: "Full recorded case duration (days), all valid cases in the available history"
+kable(rbindlist(history_lengths), digits = 2)
+```
+
+```{r}
+#| label: tbl-case-days
+#| tbl-cap: "Continuous case length summaries for cases overlapping observed 2021"
+kable(rbindlist(case_summary), digits = 2)
+```
+
+```{r}
+#| label: fig-case-length
+#| fig-cap: "Observed in-year case lengths in 2021, including cases already ongoing at baseline."
+#| fig-width: 9
+#| fig-height: 5
+ggplot(rbindlist(case_bins), aes(band, percent, fill = sex_group)) + geom_col(position = "dodge") +
+  facet_wrap(~benefit) + labs(x = "Observed case days in 2021", y = "Cases (%)", fill = "Sex code")
+```
+
+## Return to work and sustainable return to work
+
+### Index population and denominators
+
+The first table describes the first eligible long SA case per person, including all diagnoses. The second uses the first qualifying MSD/CMD case per person. These populations overlap and must not be added together. The detailed duration and employment sections below use `r params$index_population` (set the report parameter to `all` for the all-cause index population).
+
+For percentages, RTW and SRTW use their respective non-missing outcomes as the denominator, with unknown outcomes shown explicitly. These are descriptive proportions, **not censoring-adjusted survival probabilities**. SRTW among RTW is a separate conditional proportion.
+
+```{r}
+#| label: rtw-load
+#| include: false
+rtw_all <- read_dt("rtw_index_2021.parquet")
+rtw_target <- read_dt("rtw_index_msd_cmd_2021.parquet")
+rtw_all[, sex_group := sex_label(sex)]
+rtw_target[, sex_group := sex_label(sex)]
+rtw_table <- function(DT, by_cols) {
+  DT[, .(N = .N,
+    rtw_yes = sum(rtw == 1L, na.rm = TRUE), rtw_no = sum(rtw == 0L, na.rm = TRUE),
+    rtw_unknown = sum(is.na(rtw)), rtw_pct = pct(rtw == 1L),
+    srtw_yes = sum(srtw_3m == 1L, na.rm = TRUE), srtw_no = sum(srtw_3m == 0L, na.rm = TRUE),
+    srtw_unknown = sum(is.na(srtw_3m)), srtw_pct = pct(srtw_3m == 1L)), by = by_cols]
+}
+rtw <- if (params$index_population == "MSD_CMD") rtw_target else rtw_all
+```
+
+```{r}
+#| label: tbl-rtw-all
+#| tbl-cap: "RTW and SRTW, first qualifying all-cause long SA case per person"
+kable(rtw_table(rtw_all, "sex_group"), digits = 2)
+```
+
+```{r}
+#| label: tbl-rtw-target
+#| tbl-cap: "RTW and SRTW, first qualifying MSD/CMD long SA case per person"
+kable(rtw_table(rtw_target, c("sex_group", "diagnosis_group")), digits = 2)
+```
+
+```{r}
+#| label: tbl-rtw-diagnosis-coverage
+#| tbl-cap: "Recorded diagnosis coverage in the all-cause index population"
+kable(rtw_all[, .(N = .N), by = .(sex_group, diagnosis_group)])
+```
+
+```{r}
+#| label: fig-rtw-status
+#| fig-cap: "RTW and SRTW outcomes in the selected index population, including unknown outcomes."
+#| fig-width: 9
+#| fig-height: 5
+outcome_dist <- rbindlist(lapply(c("rtw", "srtw_3m"), function(v) {
+  z <- rtw[, .(N = .N), by = .(sex_group, diagnosis_group, value = get(v))]
+  z[, `:=`(percent = 100 * N / sum(N), outcome = if (v == "rtw") "RTW" else "SRTW"),
+    by = .(sex_group, diagnosis_group)]
+  z[, result := fcase(is.na(value), "Unknown", value == 1L, "Yes", default = "No")]
+  z
+}))
+if (nrow(outcome_dist)) {
+  ggplot(outcome_dist, aes(outcome, percent, fill = result)) + geom_col(width = .65) +
+    facet_grid(diagnosis_group ~ sex_group) +
+    scale_fill_manual(values = c(Yes = "#3478A6", No = "#CF8B37", Unknown = "#D4D4D4")) +
+    labs(x = NULL, y = "Index persons (%)", fill = "Outcome")
+} else cat("No index cases in the selected population. Confirm diagnosis field and codes.")
+```
+
+### Index characteristics and follow-up endpoint
+
+```{r}
+#| label: tbl-index-characteristics
+#| tbl-cap: "Index eligibility timing and age in the selected index population"
+kable(rtw[, .(N = .N, age_mean = round(mean(age_2020, na.rm = TRUE), 1),
+  age_median = as.numeric(median(age_2020, na.rm = TRUE)),
+  eligible_at_start = sum(index_type == "Eligible at follow-up start")),
+  by = .(sex_group, diagnosis_group)], digits = 2)
+```
+
+```{r}
+#| label: tbl-followup-end
+#| tbl-cap: "Earliest administrative or censoring endpoint, regardless of earlier RTW"
+kable(rtw[, .(N = .N), by = .(sex_group, diagnosis_group, followup_end_reason)])
+```
+
+### Sustainable RTW among those with observed RTW
+
+```{r}
+#| label: tbl-conditional-srtw
+#| tbl-cap: "Conditional sustainable RTW and observed SA-free duration"
+kable(rtw[rtw == 1L, .(N_RTW = .N,
+  SRTW_yes = sum(srtw_3m == 1L, na.rm = TRUE), SRTW_no = sum(srtw_3m == 0L, na.rm = TRUE),
+  SRTW_unknown = sum(is.na(srtw_3m)), SRTW_pct = pct(srtw_3m == 1L),
+  mean_SA_free_days = round(mean(sa_free_days, na.rm = TRUE), 1),
+  median_SA_free_days = as.numeric(median(sa_free_days, na.rm = TRUE))),
+  by = .(sex_group, diagnosis_group)], digits = 2)
+```
+
+### Duration from eligibility to RTW and SA-free days
+
+These summaries describe observed returns only. SA-free time is truncated by recurrence or end of observation; the empirical distribution is not an estimate of recurrence-free survival. A person with no recurrence before censoring may have a longer actual SA-free interval.
+
+```{r}
+#| label: tbl-rtw-durations
+#| results: asis
+for (v in c("spell_days", "days_to_rtw", "sa_free_days")) {
+  cat("\n\n#### ", v, "\n\n", sep = "")
+  # Full recorded spell duration may include time after 2021; label it as such.
+  x <- if (v == "spell_days") rtw else rtw[rtw == 1L]
+  print(kable(x[, stat(get(v)), by = .(sex_group, diagnosis_group)], digits = 2))
+  cat("\n\n")
+}
+```
+
+```{r}
+#| label: fig-days-to-rtw
+#| fig-cap: "Time from eligibility to first observed SA cessation, using 30-day bins."
+#| fig-width: 9
+#| fig-height: 5
+z <- rtw[rtw == 1L & !is.na(days_to_rtw), .(N = .N),
+  by = .(sex_group, diagnosis_group, day_bin = 30L * (days_to_rtw %/% 30L))]
+if (nrow(z)) {
+  z[, percent := 100 * N / sum(N), by = .(sex_group, diagnosis_group)]
+  ggplot(z, aes(day_bin, percent, color = sex_group)) + geom_line() + geom_point(size = 1.8) +
+    facet_wrap(~diagnosis_group) + labs(x = "Days from eligibility (bin start)", y = "Observed RTW (%)", color = "Sex code")
+} else cat("No observed RTW in the selected index population.")
+```
+
+```{r}
+#| label: fig-sa-free-days
+#| fig-cap: "Observed consecutive days without recorded SA after RTW, using 30-day bins."
+#| fig-width: 9
+#| fig-height: 5
+z <- rtw[rtw == 1L & !is.na(sa_free_days), .(N = .N),
+  by = .(sex_group, diagnosis_group, day_bin = 30L * (sa_free_days %/% 30L))]
+if (nrow(z)) {
+  z[, percent := 100 * N / sum(N), by = .(sex_group, diagnosis_group)]
+  ggplot(z, aes(day_bin, percent, color = sex_group)) + geom_line() + geom_point(size = 1.8) +
+    facet_wrap(~diagnosis_group) + labs(x = "Observed SA-free days (bin start)", y = "Observed RTW (%)", color = "Sex code")
+} else cat("No observed SA-free intervals in the selected index population.")
+```
+
+### Monthly RTW and SRTW events
+
+```{r}
+#| label: fig-monthly-events
+#| fig-cap: "Observed RTW starts and SRTW completions by calendar month. These are counts, not rates."
+#| fig-width: 9
+#| fig-height: 5
+z <- rbindlist(lapply(c("rtw_date", "srtw_date"), function(v) {
+  x <- rtw[!is.na(get(v)), .(N = .N), by = .(sex_group, month = format(as.Date(get(v)), "%Y-%m"))]
+  x[, outcome := if (v == "rtw_date") "RTW start" else "SRTW completion"]
+  x
+}))
+if (nrow(z)) {
+  ggplot(z, aes(as.Date(paste0(month, "-01")), N, color = outcome)) + geom_line() + geom_point() +
+    facet_wrap(~sex_group) + labs(x = "Month", y = "Persons", color = "Event")
+} else cat("No observed events in the selected index population.")
+```
+
+## Employment evidence and disability pension at RTW
+
+LISA November employment, annual income and RAKS attachment do not establish three consecutive months of employment following a specific SA spell. They are supporting indicators, not a component of the primary proxy outcome in this report. DP at RTW refers to coverage by an official DP case, not necessarily full compensation.
+
+```{r}
+#| label: tbl-employment
+#| tbl-cap: "Employment and disability-pension markers among those with observed RTW, by SRTW outcome"
+kable(rtw[rtw == 1L, .(N = .N,
+  employed_nov2020_pct = pct(employed_bl == 1L), employed_nov2020_unknown = sum(is.na(employed_bl)),
+  employed_nov2021_pct = pct(employed_fu == 1L), employed_nov2021_unknown = sum(is.na(employed_fu)),
+  work_income2021_pct = pct(work_income_fu == 1L), work_income2021_unknown = sum(is.na(work_income_fu)),
+  DP_at_RTW_pct = pct(dp_at_rtw == 1L), DP_at_RTW_unknown = sum(is.na(dp_at_rtw))),
+  by = .(sex_group, diagnosis_group, srtw_3m)], digits = 2)
+```
+
+```{r}
+#| label: tbl-raks
+#| tbl-cap: "RAKS main employment attachment in 2021 among observed RTW persons (raw register codes)"
+raks_tab <- rtw[rtw == 1L, .(N = .N), by = .(sex_group, srtw_3m, raks_huvudanknytning_fu)]
+raks_tab[, percent := 100 * N / sum(N), by = .(sex_group, srtw_3m)]
+kable(raks_tab, digits = 2)
+```
+
+## Interpretation and limitations
+
+The report is descriptive. All-cause recurrence is assessed using available MiDAS records, which may omit employer-paid short sickness absence; the latest known compensated day need not represent a clinically verified return. Net benefit shares do not establish mutually exclusive daily labour-market states. Historical data completeness, diagnosis definitions, benefit codes and the extent coding should be confirmed before inferential analysis. We conservatively flag incomplete interval histories and avoid interpreting overlapping net totals as definitive. Death and emigration censor observation; the observed-outcome proportions should not be used as time-to-event estimates. The 14 and 9 labour-market states will be derived separately using LISA and RAKS.
+
+```{r}
+#| label: session-info
+#| code-fold: true
+sessionInfo()
+```
