@@ -1,0 +1,146 @@
+---
+title: "Return to work after long-term sickness absence"
+subtitle: "RTB 2020 | 2021 follow-up | All diagnoses"
+format:
+  html:
+    toc: true
+    number-sections: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+  cache: false
+params:
+  data_dir: ""
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(arrow)
+library(data.table)
+library(ggplot2)
+library(ggalluvial)
+library(knitr)
+parquet_base <- Sys.getenv("PARQUET_BASE", unset = "/safe/data/ANDRA_PROJEKT/20260818_anb/data_parquet")
+midas_dir <- Sys.getenv("MIDAS_OUTPUT_DIR", unset = file.path(parquet_base, "derived_2020_cohort", "midas"))
+data_dir <- if (nzchar(params$data_dir)) params$data_dir else file.path(midas_dir, "rtw_bas_annual")
+read_csv <- function(name) fread(file.path(data_dir, name))
+cols <- c("lop_nr", "sex", "age_2020", "rtw", "srtw_3m", "rtw_no_dp", "srtw_no_sa_dp", "bas_state6_fu_observed", "employment_evidence", "srtw_class", "rtw_class", "prop_post_case_free")
+D <- arrow::read_parquet(file.path(data_dir, "rtw_index_2021_annual_evidence.parquet"), col_select = tidyselect::all_of(cols))
+setDT(D)
+stopifnot(!anyDuplicated(D$lop_nr), !anyNA(D$lop_nr))
+# Calendar decades: 16-19 is a truncated first band for the adult cohort.
+D[, age_group := cut(age_2020, breaks = c(16, seq(20, 90, 10), Inf), right = FALSE,
+  labels = c("16-19", paste0(seq(20,80,10), "-", seq(29,89,10)), "90+"))]
+D[, age_group := factor(fifelse(is.na(age_group), "Missing/outside range", as.character(age_group)),
+  levels = c("16-19", paste0(seq(20,80,10), "-", seq(29,89,10)), "90+", "Missing/outside range"))]
+D[, sex_group := fifelse(is.na(sex), "Missing sex", paste("Sex =", sex))]
+# Keep source codes until the sex coding is verified.
+status <- function(x) factor(fcase(x == 1L, "Yes", x == 0L, "No", default = "Unknown"), levels = c("Yes", "No", "Unknown"))
+theme_set(theme_minimal(base_size = 12))
+```
+
+## Study population and definitions
+
+One first eligible all-cause SA spell per person; recorded spell duration at least 60 days. Eligibility is day 60 or 1 January 2021 for prevalent eligible spells. RTW denotes observed SA case cessation; SRTW denotes three calendar months without recorded SA after first cessation. Strict outcomes additionally require absence of recorded DP at cessation or during the three-month period. These are proxies, not verified work attendance. Annual BAS/RAKS evidence is supplementary. All eligible people are included in crude proportions; known-outcome proportions exclude unknown outcomes and may be affected by informative censoring. Neither is a person-time incidence rate.
+
+## Rates overall and by sex and age
+
+```{r}
+#| label: tbl-rates
+#| tbl-cap: "Outcome frequencies and alternative denominators"
+long <- melt(D[, .(sex_group, age_group, rtw, srtw_3m, rtw_no_dp, srtw_no_sa_dp)], id.vars = c("sex_group", "age_group"), variable.name = "outcome", value.name = "value")
+labels <- c(rtw = "RTW", srtw_3m = "SRTW", rtw_no_dp = "Strict RTW", srtw_no_sa_dp = "Strict SRTW")
+long[, outcome := factor(labels[as.character(outcome)], levels = unname(labels))]
+rate <- function(X, groups) {
+  Z <- X[, .(N = .N, yes = sum(value == 1L, na.rm = TRUE), no = sum(value == 0L, na.rm = TRUE), unknown = sum(is.na(value))), by = groups]
+  Z[, `:=`(pct_all = 100 * yes/N, pct_known = fifelse(yes + no > 0L, 100 * yes/(yes+no), NA_real_))]
+  Z
+}
+all_rates <- rate(long, "outcome")
+sex_rates <- rate(long, c("sex_group", "outcome"))
+age_rates <- rate(long, c("sex_group", "age_group", "outcome"))
+kable(all_rates, digits = 2)
+kable(sex_rates, digits = 2)
+```
+
+```{r}
+#| label: fig-age-rates
+#| fig-width: 10
+#| fig-height: 6
+ggplot(age_rates, aes(age_group, pct_all, colour = outcome, group = outcome)) +
+  geom_line() + geom_point() + facet_wrap(~sex_group) +
+  labs(x = "Age attained in 2020", y = "Achieved outcome (% of eligible people)", colour = "Outcome") +
+  coord_cartesian(ylim = c(0,100)) + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+#| label: tbl-age-rates
+kable(age_rates[order(sex_group, age_group, outcome)], digits = 2)
+```
+
+## Sankey / alluvial diagrams
+
+Each individual enters exactly one flow. The middle axis represents initial SA cessation. The final axis represents strict SRTW after that first cessation; no cessation by administrative follow-up end remains distinct from an indeterminate cessation. Age is baseline age, and panels correspond to sex codes. Ribbon width is the number of people, not a rate. Compare percentages above for age-specific rates.
+
+```{r}
+#| label: fig-sankey-age-sex
+#| fig-width: 12
+#| fig-height: 8
+D[, rtw_node := fcase(rtw == 1L, "RTW observed", rtw == 0L, "No RTW observed", default = "RTW unknown")]
+D[, final_node := fcase(rtw == 0L, "No RTW observed", is.na(rtw), "RTW unknown", srtw_no_sa_dp == 1L, "Strict SRTW", srtw_no_sa_dp == 0L, "Strict SRTW not achieved", default = "Strict SRTW unknown")]
+flows <- D[, .(N = .N), by = .(sex_group, age_group, rtw_node, final_node)]
+stopifnot(sum(flows$N) == nrow(D))
+ggplot(flows, aes(axis1 = age_group, axis2 = rtw_node, axis3 = final_node, y = N)) +
+  geom_alluvium(aes(fill = final_node), width = 0.13, alpha = 0.75) +
+  geom_stratum(width = 0.13, fill = "grey95", colour = "grey60") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 2.7) +
+  scale_x_discrete(limits = c("Age in 2020", "SA cessation", "Strict SRTW outcome"), expand = c(.15,.15)) +
+  facet_wrap(~sex_group, ncol = 1) +
+  labs(x = NULL, y = "Individuals", fill = "Final outcome") + theme(legend.position = "bottom", panel.grid = element_blank())
+```
+
+```{r}
+#| label: fig-sankey-sa-only
+#| fig-width: 12
+#| fig-height: 8
+D[, sa_final := fcase(rtw == 0L, "No RTW observed", is.na(rtw), "RTW unknown", srtw_3m == 1L, "SRTW", srtw_3m == 0L, "SRTW not achieved", default = "SRTW unknown")]
+sa_flows <- D[, .(N = .N), by = .(sex_group, age_group, rtw_node, sa_final)]
+ggplot(sa_flows, aes(axis1 = age_group, axis2 = rtw_node, axis3 = sa_final, y = N)) +
+  geom_alluvium(aes(fill = sa_final), width = .13, alpha = .75) +
+  geom_stratum(width = .13, fill = "grey95", colour = "grey60") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 2.7) +
+  scale_x_discrete(limits = c("Age in 2020", "SA cessation", "SA-only SRTW"), expand = c(.15,.15)) +
+  facet_wrap(~sex_group, ncol = 1) + labs(x = NULL, y = "Individuals", fill = "Final outcome") + theme(legend.position = "bottom", panel.grid = element_blank())
+```
+
+## Employment evidence and labour-market destination
+
+```{r}
+#| label: tbl-srtw-bas
+B <- D[srtw_no_sa_dp == 1L, .N, by = .(sex_group, bas_state6_fu_observed)]
+B[, percent := 100 * N/sum(N), by = sex_group]
+kable(B[order(sex_group, -N)], digits = 2)
+kable(D[, .N, by = .(sex_group, rtw_class)][order(sex_group, -N)])
+kable(D[rtw == 1L, .N, by = .(sex_group, srtw_class)][order(sex_group, -N)])
+```
+
+## Data quality and cohort reconciliation
+
+```{r}
+#| label: tbl-qc
+qc <- read_csv("annual_compensation_qc.csv")
+qc[, sa_zero_pct := 100 * sa_zero_compensation/sa_interval_people]
+kable(qc, digits = 2)
+kable(read_csv("annual_missing_extent.csv"), digits = 2)
+bas_counts <- read_csv("bas_state6_counts.csv")
+bas_n <- bas_counts[, .(BAS_N = sum(N)), by = year]
+reconcile <- merge(qc[, .(year, FK_N = N)], bas_n, by = "year")
+reconcile[, difference := BAS_N - FK_N]
+kable(reconcile)
+if (any(reconcile$difference != 0)) cat("\n**Warning:** annual FK and BAS denominators differ. Verify cohort ID membership before treating these as the same fixed cohort. Strict outcomes and post-cessation uncertainty may be affected by missing annual FK linkage.\n")
+```
+
+The report does not require `midas_run_info.csv` or any diagnosis-specific output. It does not rerun register processing. Keep individual-level data, tables and HTML within the approved secure environment; apply disclosure rules before release, particularly for small age-by-sex cells.
